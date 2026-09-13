@@ -259,10 +259,7 @@ public class HondaConnectManager {
             ret = modeMgrManager_.sendModeMgrOnReq(idx, ModeMgrMode.REQUEST_MODE);
             if (Log.isVerbose()) Log.v(TAG, "requestAudioFocus sendModeMgrOnReq result= " + ret);
 
-            try {
-                Thread.sleep(200);
-            } catch (InterruptedException ignored) {
-            }
+            pauseOffMainThread(200);
 
             if (Log.isVerbose()) Log.v(TAG, "requestAudioFocus sendModeMgrOnCnf idx= " + idx + ",state = " + ModeMgrMode.CONFIRM_MODE);
             ret = modeMgrManager_.sendModeMgrOnCnf(idx, ModeMgrMode.CONFIRM_MODE);
@@ -298,10 +295,7 @@ public class HondaConnectManager {
 //            if (Log.isDebug()) Log.d(TAG, "releaseAudioFocus -> wait for cond");
 //            waitForCond(500);
 
-            try {
-                Thread.sleep(200);
-            } catch (InterruptedException ignored) {
-            }
+            pauseOffMainThread(200);
 
             if (Log.isVerbose()) Log.v(TAG, "releaseAudioFocus sendModeMgrOffCnf idx= " + idx + ", state = " + ModeMgrMode.CONFIRM_MODE);
             ret = modeMgrManager_.sendModeMgrOffCnf(idx, ModeMgrMode.CONFIRM_MODE);
@@ -319,6 +313,19 @@ public class HondaConnectManager {
     public void decreaseVolume(){
         if (Log.isVerbose()) Log.v(TAG, "decreaseVolume");
         modeMgrManager_.reqModeMgrSteeringVolCmd(false);
+    }
+
+    // The Honda ModeMgr handshake needs a short settling delay between the
+    // request and the confirm. Never do that on the UI thread, otherwise it
+    // blocks input/rendering (ANR/freeze).
+    private void pauseOffMainThread(long ms){
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return;
+        }
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
     }
 
     // Used in onCreate
@@ -571,6 +578,12 @@ public class HondaConnectManager {
     private void registerModeMgrCallback(){
         if (Log.isDebug()) Log.d(TAG, "registerModeMgrCallback");
         if (modeMgrManager_ != null) {
+            if (modeMgrServiceCallBack_ != null) {
+                // Already registered with this ModeMgr instance; re-registering
+                // on every onResume would leak callbacks.
+                if (Log.isVerbose()) Log.v(TAG, "registerModeMgrCallback already registered, skip");
+                return;
+            }
             int idx = settings_.advanced.modeMgrAudioIdx();
             if (Log.isVerbose()) Log.v(TAG, "registerModeMgrCallback idx " + idx);
             modeMgrServiceCallBack_ = new ModeMgrServiceCallBack();
