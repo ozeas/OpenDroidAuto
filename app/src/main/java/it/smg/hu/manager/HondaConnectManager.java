@@ -34,6 +34,16 @@ public class HondaConnectManager {
 //        public static final String MODEMGR_KEY_CALLBACK = "MODEMGR KEY CALLBACK";
     }
 
+    /**
+     * Recebe eventos de tecla do volante (AVANÇAR/VOLTAR faixa, volume, source, etc.)
+     * vindos dos serviços Honda (SteeringMenuService / ModeMgr SW key event).
+     * O {@link it.smg.hu.projection.InputDevice} registra-se aqui para converter
+     * esses eventos em comandos Android Auto (NEXT/PREV) e volume.
+     */
+    public interface SteeringWheelKeyListener {
+        void onSteeringWheelKey(int keyType);
+    }
+
     public static class  AudioStreamType {
         public static final int ADA_NORMAL = 11;
         public static final int ADA_INTERRUPT = 12;
@@ -79,6 +89,8 @@ public class HondaConnectManager {
     private ProcessControl pControl_;
 //    private CountDownLatch waitCond_;
 
+    private SteeringWheelKeyListener steeringWheelKeyListener_;
+
     private final Handler mainHandler_;
 
     public static void init(Context context){
@@ -87,6 +99,44 @@ public class HondaConnectManager {
 
     public static HondaConnectManager instance(){
         return instance_;
+    }
+
+    public void setSteeringWheelKeyListener(SteeringWheelKeyListener listener){
+        steeringWheelKeyListener_ = listener;
+    }
+
+    private void dispatchSteeringWheelKey(int keyType){
+        if (steeringWheelKeyListener_ != null) {
+            steeringWheelKeyListener_.onSteeringWheelKey(normalizeSteeringKeyType(keyType));
+        }
+    }
+
+    /**
+     * Normaliza o código de tecla do volante recebido dos serviços Honda para o
+     * espaço {@code KEYCODE_STRG_*} (0xFFFFxxxx) usado pelo keymap. Alguns
+     * firmwares entregam {@code MODE_KEY_CMD_STRG_*} (2..21) no lugar de
+     * {@code KEYCODE_STRG_*}; aqui tratamos como fallback.
+     */
+    private int normalizeSteeringKeyType(int keyType){
+        switch (keyType) {
+            case ModeMgrManager.MODE_KEY_CMD_STRG_VOL_UP:
+            case ModeMgrManager.MODE_KEY_CMD_STRG_VOL_UP_L:
+                return ModeMgrManager.KEYCODE_STRG_VOLUME_UP;
+            case ModeMgrManager.MODE_KEY_CMD_STRG_VOL_DOWN:
+            case ModeMgrManager.MODE_KEY_CMD_STRG_VOL_DOWN_L:
+                return ModeMgrManager.KEYCODE_STRG_VOLUME_DOWN;
+            case ModeMgrManager.MODE_KEY_CMD_STRG_CH_UP:
+            case ModeMgrManager.MODE_KEY_CMD_STRG_CH_UP_L:
+                return ModeMgrManager.KEYCODE_STRG_CH_UP;
+            case ModeMgrManager.MODE_KEY_CMD_STRG_CH_DOWN:
+            case ModeMgrManager.MODE_KEY_CMD_STRG_CH_DOWN_L:
+                return ModeMgrManager.KEYCODE_STRG_CH_DOWN;
+            case ModeMgrManager.MODE_KEY_CMD_STRG_SOURCE:
+            case ModeMgrManager.MODE_KEY_CMD_STRG_SOURCE_L:
+                return ModeMgrManager.KEYCODE_STRG_SOURCE;
+            default:
+                return keyType;
+        }
     }
 
     @SuppressLint("WrongConstant")
@@ -277,6 +327,7 @@ public class HondaConnectManager {
 
         bindToEcNcService();
         bindToWheelService();
+        registerSWKeyEventCallback();
 
     }
 
@@ -321,6 +372,7 @@ public class HondaConnectManager {
             unregisterModeMgrCallback();
         }
 
+        unregisterSWKeyEventCallback();
         unregisterSteeringMenuCallback();
         unbindToWheelService();
     }
@@ -375,22 +427,28 @@ public class HondaConnectManager {
             return;
         }
 
-        if (boundToEcNcService_) {
-            if (micVrStarted_){
-                if (Log.isWarn()) Log.w(TAG, "mic session already started");
-                return;
+        if (boundToEcNcService_ && ecNcServiceIface_ != null) {
+            // If a previous session was not cleanly ended (endVr failed or was
+            // never called), force it closed first — otherwise the VR session
+            // stays "already started" and the mic never works again (Gemini
+            // responds once and then stops).
+            if (micVrStarted_) {
+                if (Log.isWarn()) Log.w(TAG, "mic session still marked started, forcing endVr before startVR");
+                try {
+                    ecNcServiceIface_.endVr();
+                } catch (RemoteException e) {
+                    Log.e(TAG, "endVr (pre-start) exception", e);
+                }
+                micVrStarted_ = false;
             }
 
             try {
                 int ret = ecNcServiceIface_.startVR(true);
-                if (Log.isDebug()) {
-                    Log.d(TAG, "ecNcServiceIface_ startVR ret= " + ret);
-//                    mainHandler_.post(() -> {
-//                        Toast.makeText(context_, "ecNcServiceIface_ startVR ret= " + ret, Toast.LENGTH_SHORT).show();
-//                    });
-                }
+                if (Log.isDebug()) Log.d(TAG, "ecNcServiceIface_ startVR ret= " + ret);
                 if (ret == 0) {
                     micVrStarted_ = true;
+                } else {
+                    Log.w(TAG, "startVR failed with ret=" + ret);
                 }
             } catch (RemoteException e) {
                 Log.e(TAG, "startVR exception", e);
@@ -405,27 +463,21 @@ public class HondaConnectManager {
             return;
         }
 
-        if (boundToEcNcService_) {
+        if (boundToEcNcService_ && ecNcServiceIface_ != null) {
             if (!micVrStarted_) {
-                Log.w(TAG, "no mic session started, return");
+                if (Log.isDebug()) Log.d(TAG, "no mic session started, return");
                 return;
             }
 
             try {
                 int ret = ecNcServiceIface_.endVr();
-                if (Log.isDebug()) {
-                    Log.d(TAG, "ecNcServiceIface_ endVr ret= " + ret);
-//                    mainHandler_.post(() -> {
-//                        Toast.makeText(context_, "ecNcServiceIface_ endVr ret= " + ret, Toast.LENGTH_SHORT).show();
-//                    });
-                }
-                if (ret == 0) {
-                    micVrStarted_ = false;
-                }
+                if (Log.isDebug()) Log.d(TAG, "ecNcServiceIface_ endVr ret= " + ret);
             } catch (RemoteException e) {
                 Log.e(TAG, "endVr exception", e);
             }
-
+            // Reset regardless of the endVr result, so a failed endVr never
+            // leaves the session permanently "started".
+            micVrStarted_ = false;
         }
     }
 
@@ -487,9 +539,44 @@ public class HondaConnectManager {
         modeMgrServiceCallBack_ = null;
     }
 
+    private void registerSWKeyEventCallback(){
+        if (modeMgrManager_ != null && modeMgrServiceSWKeyEventCallBack_ == null) {
+            int idx = settings_.advanced.steeringWheelIdx();
+            if (Log.isVerbose()) Log.v(TAG, "registerModeMgrSWKeyEventCallback idx " + idx);
+            try {
+                modeMgrServiceSWKeyEventCallBack_ = new ModeMgrServiceSWKeyEventCallBack();
+                int ret = modeMgrManager_.registerModeMgrSWKeyEventCallback(idx, modeMgrServiceSWKeyEventCallBack_);
+                if (Log.isDebug()) Log.d(TAG, "registerModeMgrSWKeyEventCallback ret " + ret);
+            } catch (Exception e) {
+                Log.e(TAG, "error registering SW key event callback", e);
+                modeMgrServiceSWKeyEventCallBack_ = null;
+            }
+        }
+    }
+
+    private void unregisterSWKeyEventCallback(){
+        if (modeMgrManager_ != null && modeMgrServiceSWKeyEventCallBack_ != null) {
+            int idx = settings_.advanced.steeringWheelIdx();
+            if (Log.isVerbose()) Log.v(TAG, "unregisterModeMgrSWKeyEventCallback idx " + idx);
+            try {
+                int ret = modeMgrManager_.unregisterModeMgrSWKeyEventCallback(idx);
+                if (Log.isDebug()) Log.d(TAG, "unregisterModeMgrSWKeyEventCallback ret " + ret);
+            } catch (Exception e) {
+                Log.e(TAG, "error unregistering SW key event callback", e);
+            }
+            modeMgrServiceSWKeyEventCallBack_ = null;
+        }
+    }
+
     private void registerModeMgrCallback(){
         if (Log.isDebug()) Log.d(TAG, "registerModeMgrCallback");
         if (modeMgrManager_ != null) {
+            if (modeMgrServiceCallBack_ != null) {
+                // Already registered with this ModeMgr instance; re-registering
+                // on every onResume would leak callbacks.
+                if (Log.isVerbose()) Log.v(TAG, "registerModeMgrCallback already registered, skip");
+                return;
+            }
             int idx = settings_.advanced.modeMgrAudioIdx();
             if (Log.isVerbose()) Log.v(TAG, "registerModeMgrCallback idx " + idx);
             modeMgrServiceCallBack_ = new ModeMgrServiceCallBack();
@@ -533,7 +620,17 @@ public class HondaConnectManager {
 
         public boolean onSteeringSWDown(int keytype) {
             if (Log.isVerbose()) Log.v(TAG, "onSteeringSWDown " + keytype);
+            dispatchSteeringWheelKey(keytype);
             return true;
+        }
+    };
+
+    private class ModeMgrServiceSWKeyEventCallBack extends IModeMgrServiceSWKeyEventCallBack.Stub {
+        private static final String TAG = "HondaConnectManager-ModeMgrSWKeyEventCallBack";
+
+        public void rcvStrgKeyEvent(int keytype, int value) throws RemoteException {
+            if (Log.isVerbose()) Log.v(TAG, "rcvStrgKeyEvent keytype=" + keytype + " value=" + value);
+            dispatchSteeringWheelKey(keytype);
         }
     };
 

@@ -1,6 +1,7 @@
 package it.smg.hu.ui;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -71,6 +72,11 @@ public class PlayerActivity extends Activity implements ServiceConnection, Surfa
         }
 
         surfaceView_ = findViewById(R.id.surfaceView);
+
+        // Register the local receiver for the whole activity lifetime, so it
+        // still receives START_VIDEO_INDICATION while the app is minimized
+        // (e.g. during a phone call).
+        initReceivers();
     }
 
     @Override
@@ -131,7 +137,6 @@ public class PlayerActivity extends Activity implements ServiceConnection, Surfa
         NotificationFactory.instance().dismissAll();
         AppBadge.instance().dismiss();
 
-        initReceivers();
         isActive_ = true;
     }
 
@@ -151,7 +156,6 @@ public class PlayerActivity extends Activity implements ServiceConnection, Surfa
 
         AppBadge.instance().show();
 
-        localBroadcastManager_.unregisterReceiver(localReceiver_);
         isActive_ = false;
     }
 
@@ -187,6 +191,12 @@ public class PlayerActivity extends Activity implements ServiceConnection, Surfa
     protected void onDestroy() {
         super.onDestroy();
         if (Log.isDebug()) Log.d(TAG, "onDestroy");
+        if (localReceiver_ != null) {
+            try {
+                localBroadcastManager_.unregisterReceiver(localReceiver_);
+            } catch (IllegalArgumentException ignored) {}
+            localReceiver_ = null;
+        }
     }
 
     private void initReceivers(){
@@ -194,6 +204,7 @@ public class PlayerActivity extends Activity implements ServiceConnection, Surfa
         IntentFilter localFilter = new IntentFilter();
         localFilter.addAction(ODAService.STOP_ACTION);
         localFilter.addAction(ODAService.STOP_VIDEO_INDICATION);
+        localFilter.addAction(ODAService.START_VIDEO_INDICATION);
         localReceiver_ = new LocalReceiver();
         localBroadcastManager_.registerReceiver(localReceiver_, localFilter);
     }
@@ -269,6 +280,19 @@ public class PlayerActivity extends Activity implements ServiceConnection, Surfa
 
             } else if (ODAService.STOP_VIDEO_INDICATION.equalsIgnoreCase(intent.getAction())){
                 moveTaskToBack(true);
+
+            } else if (ODAService.START_VIDEO_INDICATION.equalsIgnoreCase(intent.getAction())){
+                // Bring the projection back to the foreground only when it is
+                // actually backgrounded (e.g. after a phone call). Doing it
+                // while already in front re-triggers the activity lifecycle,
+                // which re-negotiates the video focus and restarts the video
+                // in an endless loop (blinking dark screen).
+                if (!isActive_) {
+                    ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                    if (am != null) {
+                        am.moveTaskToFront(getTaskId(), 0);
+                    }
+                }
             }
         }
     }
